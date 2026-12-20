@@ -100,13 +100,33 @@ class ShiftAssignment(Document):
 		if self.status == "Inactive":
 			return
 
-		overlapping_dates = self.get_overlapping_dates()
+		# Candidates include assignments on adjacent dates: an overnight shift
+		# spills into the next day, so it can overlap a shift assigned only on
+		# the following date (and vice versa) even though the date ranges
+		# themselves do not intersect.
+		candidates = self.get_overlapping_dates()
+		if not len(candidates):
+			return
+
+		overlapping_dates = [
+			d
+			for d in candidates
+			if (not d.end_date or getdate(d.end_date) >= getdate(self.start_date))
+			and (not self.end_date or getdate(d.start_date) <= getdate(self.end_date))
+		]
 		if len(overlapping_dates):
 			self.validate_same_date_multiple_shifts(overlapping_dates)
-			# if dates are overlapping, check if timings are overlapping, else allow
-			for d in overlapping_dates:
-				if has_overlapping_timings(self.shift_type, d.shift_type):
-					self.throw_overlap_error(d)
+
+		for d in candidates:
+			if has_overlapping_assignment_timings(
+				self.shift_type,
+				self.start_date,
+				self.end_date,
+				d.shift_type,
+				d.start_date,
+				d.end_date,
+			):
+				self.throw_overlap_error(d)
 
 	def validate_same_date_multiple_shifts(self, overlapping_dates):
 		if cint(frappe.db.get_single_value("HR Settings", "allow_multiple_shift_assignments")):
@@ -143,18 +163,27 @@ class ShiftAssignment(Document):
 		shift = frappe.qb.DocType("Shift Assignment")
 		query = (
 			frappe.qb.from_(shift)
-			.select(shift.name, shift.shift_type, shift.docstatus, shift.status)
+			.select(
+				shift.name,
+				shift.shift_type,
+				shift.start_date,
+				shift.end_date,
+				shift.docstatus,
+				shift.status,
+			)
 			.where(
 				(shift.employee == self.employee)
 				& (shift.docstatus == 1)
 				& (shift.name != self.name)
 				& (shift.status == "Active")
-				& ((shift.end_date >= self.start_date) | (shift.end_date.isnull()))
+				# widen by a day on either side for overnight shifts that
+				# spill into the neighbouring date
+				& ((shift.end_date >= add_days(self.start_date, -1)) | (shift.end_date.isnull()))
 			)
 		)
 
 		if self.end_date:
-			query = query.where(shift.start_date <= self.end_date)
+			query = query.where(shift.start_date <= add_days(self.end_date, 1))
 
 		return query.run(as_dict=True)
 
@@ -184,6 +213,51 @@ def has_overlapping_timings(shift_1: str, shift_2: str) -> bool:
 			d.end_time += timedelta(days=1)
 
 	return s1.end_time > s2.start_time and s1.start_time < s2.end_time
+
+
+def has_overlapping_assignment_timings(
+	shift_1: str,
+	start_date_1: str | date,
+	end_date_1: str | date | None,
+	shift_2: str,
+	start_date_2: str | date,
+	end_date_2: str | date | None,
+) -> bool:
+	"""
+	Checks whether two shift assignments overlap in real time.
+
+	Each assignment runs its shift on every date in its range (open-ended
+	when there is no end date), and an overnight shift ends on the following
+	date. Comparing only the timings as if both shifts started on the same
+	date misses an overnight shift overlapping an early shift assigned on
+	the next date, so the second shift is also compared shifted by a day in
+	each direction -- but only for day offsets that the two date ranges can
+	actually produce, so a single-day overnight shift does not clash with a
+	early shift on that same date.
+	"""
+
+	s1 = frappe.db.get_value("Shift Type", shift_1, ["start_time", "end_time"], as_dict=True)
+	s2 = frappe.db.get_value("Shift Type", shift_2, ["start_time", "end_time"], as_dict=True)
+
+	for d in [s1, s2]:
+		if d.end_time <= d.start_time:
+			d.end_time += timedelta(days=1)
+
+	# A shift lasts at most a day, so instances can only meet when the second
+	# assignment's date is at most a day away from the first one's.
+	for offset in (-1, 0, 1):
+		# offset is (date of a shift_2 instance) - (date of a shift_1 instance);
+		# it is achievable when the ranges, shifted by offset, intersect.
+		if end_date_1 and getdate(start_date_2) > getdate(end_date_1) + timedelta(days=offset):
+			continue
+		if end_date_2 and getdate(start_date_1) > getdate(end_date_2) - timedelta(days=offset):
+			continue
+
+		shift = timedelta(days=offset)
+		if s1.end_time > s2.start_time + shift and s1.start_time < s2.end_time + shift:
+			return True
+
+	return False
 
 
 @frappe.whitelist()

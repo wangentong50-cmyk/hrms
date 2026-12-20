@@ -147,6 +147,34 @@ class TestShiftAssignment(HRMSTestSuite):
 		assignment = make_shift_assignment(shift_type.name, employee, date, do_not_submit=True)
 		self.assertRaises(OverlappingShiftError, assignment.save)
 
+	def test_overlap_for_overnight_shift_spilling_into_next_date(self):
+		employee = make_employee("test_shift_assignment@example.com", company="_Test Company")
+		date = getdate()
+		frappe.db.set_single_value("HR Settings", "allow_multiple_shift_assignments", 1)
+
+		# overnight shift on `date` runs until 06:00 on the next date
+		setup_shift_type(shift_type="Overnight Shift", start_time="21:00:00", end_time="06:00:00")
+		make_shift_assignment("Overnight Shift", employee, date, date)
+
+		# an early shift assigned only on the next date overlaps it in real time,
+		# even though the two assignments' date ranges do not intersect
+		setup_shift_type(shift_type="Night Late Shift", start_time="01:00:00", end_time="08:00:00")
+		assignment = make_shift_assignment(
+			"Night Late Shift", employee, add_days(date, 1), add_days(date, 1), do_not_submit=True
+		)
+		self.assertRaises(OverlappingShiftError, assignment.save)
+
+		# the same early shift on the same date does not overlap: it ends before
+		# the overnight shift starts
+		assignment = make_shift_assignment("Night Late Shift", employee, date, date)
+		self.assertEqual(assignment.docstatus, 1)
+		assignment.cancel()
+
+		# a shift starting exactly when the overnight shift ends is fine
+		setup_shift_type(shift_type="Morning Shift", start_time="06:00:00", end_time="14:00:00")
+		assignment = make_shift_assignment("Morning Shift", employee, add_days(date, 1), add_days(date, 1))
+		self.assertEqual(assignment.docstatus, 1)
+
 	def test_calendar(self):
 		employee1 = make_employee("test_shift_assignment1@example.com", company="_Test Company")
 		employee2 = make_employee("test_shift_assignment2@example.com", company="_Test Company")
